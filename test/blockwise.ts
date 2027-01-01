@@ -12,6 +12,7 @@ import { generate, Packet, parse } from 'coap-packet'
 import { getOption, parseBlock2 } from '../lib/helpers'
 import { generateBlockOption, parseBlockOption, exponentToByteSize, byteSizeToExponent } from '../lib/block'
 import dgram from 'dgram'
+import { EventEmitter } from 'events'
 import { expect } from 'chai'
 
 describe('blockwise2', function () {
@@ -1106,5 +1107,78 @@ describe('block transfer progress events', function () {
             req.on('error', done)
             req.end()
         }).timeout(3000)
+    })
+})
+
+describe('Block1 reassembly on the server', function () {
+    let server
+    let sock: any
+    let sent: Buffer[]
+    let messageId: number
+
+    beforeEach(function (done) {
+        messageId = 100
+        sent = []
+        server = createServer((req, res) => {
+            res.statusCode = '2.04'
+            res.end(req.payload)
+        })
+        // A fake socket keeps the test off the network: the server only
+        // needs an EventEmitter it can listen on and send through.
+        sock = new EventEmitter()
+        sock.send = (buf: Buffer, offset: number, length: number, port: number, address: string, callback?: (err: Error | null, bytes: number) => void) => {
+            sent.push(Buffer.from(buf.subarray(offset, offset + length)))
+            if (callback != null) {
+                callback(null, length)
+            }
+        }
+        server.listen(sock, done)
+    })
+
+    afterEach(function () {
+        server.close()
+    })
+
+    async function sendBlock (num: number, more: number, payload: string): Promise<any> {
+        const packet = generate({
+            code: '0.03',
+            confirmable: true,
+            messageId: messageId++,
+            token: Buffer.from([0xb1, 0x00, 0x01]),
+            options: [
+                { name: 'Uri-Path', value: Buffer.from('blk') },
+                { name: 'Block1', value: generateBlockOption(num, more, 0) }
+            ],
+            payload: Buffer.from(payload)
+        })
+        sock.emit('message', packet, { address: '127.0.0.1', port: 12345, family: 'IPv4', size: packet.length })
+        for (let i = 0; i < 100 && sent.length === 0; i++) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        expect(sent).to.have.lengthOf(1)
+        return parse(sent.shift() as Buffer)
+    }
+
+    it('answers 4.08 for a missing block and accepts the next transfer', async function () {
+        expect((await sendBlock(0, 1, 'A'.repeat(16))).code).to.equal('2.31')
+        // Block 1 never arrives, so the final block cannot be reassembled.
+        expect((await sendBlock(2, 0, 'C'.repeat(16))).code).to.equal('4.08')
+
+        expect((await sendBlock(0, 1, 'X'.repeat(16))).code).to.equal('2.31')
+        const response = await sendBlock(1, 0, 'Y'.repeat(16))
+        expect(response.code).to.equal('2.04')
+        expect(response.payload.toString()).to.equal('X'.repeat(16) + 'Y'.repeat(16))
+    })
+
+    it('discards fragments of an aborted transfer when a new one starts', async function () {
+        expect((await sendBlock(0, 1, 'A'.repeat(16))).code).to.equal('2.31')
+        expect((await sendBlock(1, 1, 'B'.repeat(16))).code).to.equal('2.31')
+        expect((await sendBlock(2, 1, 'C'.repeat(16))).code).to.equal('2.31')
+
+        // The client gives up and starts a shorter upload with the same token.
+        expect((await sendBlock(0, 1, 'X'.repeat(16))).code).to.equal('2.31')
+        const response = await sendBlock(1, 0, 'Y'.repeat(16))
+        expect(response.code).to.equal('2.04')
+        expect(response.payload.toString()).to.equal('X'.repeat(16) + 'Y'.repeat(16))
     })
 })

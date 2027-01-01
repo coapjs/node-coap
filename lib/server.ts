@@ -597,6 +597,11 @@ class CoAPServer extends EventEmitter {
             const blockState = parseBlockOption(block1Buff)
 
             if (blockState != null) {
+                if (blockState.num === 0 && cacheKey != null) {
+                    // A new transfer discards fragments left behind by an
+                    // earlier, aborted one, as Block2 already does above.
+                    this._block1Cache.remove(cacheKey)
+                }
                 const cachedData = this._block1Cache.getWithDefaultInsert(cacheKey)
                 const blockByteSize = Math.pow(2, 4 + blockState.size)
                 const incomingByteIndex = blockState.num * blockByteSize
@@ -615,6 +620,7 @@ class CoAPServer extends EventEmitter {
                     const byteTotalSum =
                         incomingByteIndex + request.payload.length
                     let next = 0
+                    let incomplete = false
                     const concat = Buffer.alloc(byteTotalSum)
                     for (let i = 0; i < byteOffsets.length; i++) {
                         if (byteOffsets[i] === next) {
@@ -625,23 +631,28 @@ class CoAPServer extends EventEmitter {
                             buff.copy(concat, next, 0, buff.length)
                             next += buff.length
                         } else {
-                            throw new Error(
-                                'Byte offset not the next in line...'
-                            )
+                            incomplete = true
+                            break
                         }
                     }
 
+                    // The transfer is over either way, so its fragments
+                    // must not leak into the next one.
                     if (cacheKey != null) {
                         this._block1Cache.remove(cacheKey)
                     }
 
-                    if (next === concat.length) {
-                        request.payload = concat
-                    } else {
-                        throw new Error(
-                            'Last byte index is not equal to the concat buffer length!'
-                        )
+                    if (incomplete || next !== concat.length) {
+                        // A block is missing: RFC 7959, Section 2.9
+                        if (response != null) {
+                            response.code = '4.08'
+                            response.setOption('Block1', block1Buff)
+                            response.end('Request Entity Incomplete')
+                        }
+                        return
                     }
+
+                    request.payload = concat
                 } else {
                     // More blocks to come. ACK this block
                     if (response != null) {
